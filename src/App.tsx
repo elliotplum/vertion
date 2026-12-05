@@ -665,28 +665,6 @@ function GlobalAudioPlayer({ onOpenTrack }: { onOpenTrack: (audioPath: string) =
     };
   }, [audio]);
 
-  useEffect(() => {
-    const syncPlayingAudio = () => {
-      const playingAudio = Array.from(document.querySelectorAll('audio'))
-        .find((candidate) => !candidate.paused && !candidate.ended);
-      if (playingAudio) {
-        const title = playingAudio.dataset.trackTitle || 'Audio';
-        const coverImage = playingAudio.dataset.coverImage || DEFAULT_COVER;
-        if (playingAudio !== activeAudioElement) {
-          setActiveAudio(playingAudio, title, coverImage);
-        }
-        setPlaybackTrack({
-          audio: playingAudio,
-          title,
-          coverImage,
-        });
-      }
-      setPlaybackRevision((revision) => revision + 1);
-    };
-    const intervalId = window.setInterval(syncPlayingAudio, 200);
-    return () => window.clearInterval(intervalId);
-  }, []);
-
   const duration = audio && Number.isFinite(audio.duration) ? audio.duration : 0;
   const currentTime = audio && Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
 
