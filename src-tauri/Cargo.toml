@@ -35,3 +35,10 @@ tauri-plugin-fs = "2.5.1"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+# Release build: slower to compile, smaller and faster to run.
+[profile.release]
+lto = true          # optimise across all crates at link time and drop unused code
+codegen-units = 1   # compile each crate as one unit so the optimiser sees all of it
+strip = true        # remove debug symbols from the .exe
+opt-level = "s"     # optimise for size rather than raw speed
