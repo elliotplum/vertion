@@ -179,6 +179,13 @@ function buildImportedProjects(files: MediaFile[]): ImportedProject[] {
   return Array.from(importedByPath.values());
 }
 
+interface HistoryScan {
+  files: MediaFile[];
+  folders_scanned: number;
+  folders_failed: number;
+  discovery_failed: boolean;
+}
+
 interface ScoredAudioFile {
   file: MediaFile;
   confidence: number;
@@ -1184,66 +1191,33 @@ function MainApp() {
     }
 
     setHistoryLoading(true);
-    void (async () => {
-      let recsFolders: string[] = [];
-      let libraryRoots: string[] = [];
-      let discoveryError: unknown = null;
-      const linkedProjectPaths = dashboardProjects.projects
+    const discoveryPaths = selectedDashboardProject
+      ? selectedDashboardProject.path ? [selectedDashboardProject.path] : []
+      : dashboardProjects.projects
         .map((project) => project.path)
         .filter((path): path is string => Boolean(path));
-      const discoveryPaths = selectedDashboardProject
-        ? selectedDashboardProject.path ? [selectedDashboardProject.path] : []
-        : linkedProjectPaths;
-      const recsDiscoveries = await Promise.allSettled(discoveryPaths.map((projectPath) => (
-        invoke<string[]>('find_recs_folders', { projectPath })
-      )));
-      recsDiscoveries.forEach((discovery) => {
-        if (discovery.status === 'fulfilled') recsFolders.push(...discovery.value);
-        else {
-          discoveryError = discovery.reason;
-          console.error('Unable to discover nearby RECS folders:', discovery.reason);
-        }
+    const rootSearchPath = selectedDashboardProject?.path
+      ?? discoveryPaths[0]
+      ?? scannedPath;
+    void (async () => {
+      // One call does the RECS/Sessions-root discovery and the folder scans in Rust.
+      const scan = await invoke<HistoryScan>('scan_history', {
+        scanPaths,
+        discoveryPaths,
+        rootSearchPath: rootSearchPath ?? null,
       });
-
-      const rootSearchPath = selectedDashboardProject?.path
-        ?? discoveryPaths[0]
-        ?? scannedPath;
-      if (rootSearchPath) {
-        try {
-          const libraryRoot = await invoke<string | null>('find_ableton_sessions_root', {
-            projectPath: rootSearchPath,
-          });
-          if (libraryRoot) libraryRoots = [libraryRoot];
-        } catch (error) {
-          discoveryError = error;
-          console.error('Unable to discover Ableton Sessions root:', error);
-        }
-      }
-
-      const allScanPaths = Array.from(new Set([...scanPaths, ...recsFolders, ...libraryRoots].map(getHistoryFolder).filter(Boolean)));
-      const results = await Promise.all(allScanPaths.map(async (folderPath) => {
-        try {
-          const files = await invoke<MediaFile[]>('scan_bounce_folder', { folderPath });
-          return { folderPath, files, error: null };
-        } catch (error) {
-          console.error(`Unable to scan project history at ${folderPath}:`, error);
-          return { folderPath, files: [], error };
-        }
-      }));
+      const { folders_scanned: scanned, folders_failed: failed, discovery_failed: discoveryFailed } = scan;
       const uniqueFiles = new Map<string, MediaFile>();
-      results.forEach((result) => {
-        result.files.forEach((file) => uniqueFiles.set(normalizePath(file.path), file));
-      });
+      scan.files.forEach((file) => uniqueFiles.set(normalizePath(file.path), file));
       const scannedFiles = Array.from(uniqueFiles.values()).sort((a, b) => b.modified - a.modified);
       setHistoryFiles((current) => areMediaFileListsEqual(current, scannedFiles) ? current : scannedFiles);
-      const failedScans = results.filter((result) => result.error !== null);
       let scanError: string | null = null;
-      if (failedScans.length === results.length && !discoveryError) {
+      if (failed === scanned && !discoveryFailed) {
         scanError = 'Could not load history. Check that the selected or linked folders are available.';
-      } else if (discoveryError) {
+      } else if (discoveryFailed) {
         scanError = 'Could not discover all Ableton folders; showing results from the folders that were scanned.';
-      } else if (failedScans.length > 0) {
-        scanError = `Some linked folders could not be scanned; showing results from the ${results.length - failedScans.length} available ${results.length - failedScans.length === 1 ? 'folder' : 'folders'}.`;
+      } else if (failed > 0) {
+        scanError = `Some linked folders could not be scanned; showing results from the ${scanned - failed} available ${scanned - failed === 1 ? 'folder' : 'folders'}.`;
       }
       setHistoryError(scanError);
     })().catch((error) => {

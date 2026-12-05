@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -82,10 +83,21 @@ pub struct MediaFile {
     pub created: u64,
 }
 
-#[tauri::command]
+// `(async)` runs the command on a worker thread. A plain #[tauri::command] runs on the main
+// thread, so a slow directory walk would freeze the window until it finished.
+#[tauri::command(async)]
 fn scan_bounce_folder(folder_path: String) -> Result<Vec<MediaFile>, String> {
+    collect_media_files(Path::new(&folder_path), false)
+}
+
+fn is_in_samples_folder(path: &Path) -> bool {
+    path.components().any(|component| component.as_os_str().to_string_lossy().eq_ignore_ascii_case("samples"))
+}
+
+/// Recursively lists Ableton projects and audio files under `root`.
+/// `skip_sample_audio` leaves out audio inside "Samples" folders (Ableton's own sample copies).
+fn collect_media_files(root: &Path, skip_sample_audio: bool) -> Result<Vec<MediaFile>, String> {
     let mut files = Vec::new();
-    let root = Path::new(&folder_path);
 
     if !root.exists() || !root.is_dir() {
         return Err("The provided path is not a valid directory.".into());
@@ -100,6 +112,9 @@ fn scan_bounce_folder(folder_path: String) -> Result<Vec<MediaFile>, String> {
                     "wav" | "mp3" | "flac" | "aif" | "aiff" => "audio",
                     _ => continue,
                 };
+                if skip_sample_audio && file_type == "audio" && is_in_samples_folder(entry.path()) {
+                    continue;
+                }
 
                 let metadata = entry.metadata().ok();
                 let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -131,9 +146,8 @@ fn scan_bounce_folder(folder_path: String) -> Result<Vec<MediaFile>, String> {
     Ok(files)
 }
 
-#[tauri::command]
-fn find_recs_folders(project_path: String) -> Result<Vec<String>, String> {
-    let path = Path::new(&project_path);
+fn find_recs_folders(project_path: &str) -> Result<Vec<String>, String> {
+    let path = Path::new(project_path);
     let start = if path.extension().and_then(|extension| extension.to_str())
         .map(|extension| extension.eq_ignore_ascii_case("als"))
         .unwrap_or(false)
@@ -166,9 +180,8 @@ fn find_recs_folders(project_path: String) -> Result<Vec<String>, String> {
     Ok(recs_folders)
 }
 
-#[tauri::command]
-fn find_ableton_sessions_root(project_path: String) -> Result<Option<String>, String> {
-    let path = Path::new(&project_path);
+fn find_ableton_sessions_root(project_path: &str) -> Result<Option<String>, String> {
+    let path = Path::new(project_path);
     let start = if path.extension().and_then(|extension| extension.to_str())
         .map(|extension| extension.eq_ignore_ascii_case("als"))
         .unwrap_or(false)
@@ -193,6 +206,104 @@ fn find_ableton_sessions_root(project_path: String) -> Result<Option<String>, St
     }
 
     Ok(None)
+}
+
+/// The folder whose files belong to a project: an .als file's parent folder, or the path itself.
+/// Mirrors getHistoryFolder in the frontend.
+fn history_folder(path: &str) -> String {
+    if path.to_ascii_lowercase().ends_with(".als") {
+        let end = path.rfind(['/', '\\']).unwrap_or(0);
+        path[..end].to_string()
+    } else {
+        path.trim_end_matches(['/', '\\']).to_string()
+    }
+}
+
+fn comparable_path(path: &str) -> String {
+    path.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+#[derive(Serialize)]
+struct HistoryScan {
+    files: Vec<MediaFile>,
+    folders_scanned: usize,
+    folders_failed: usize,
+    discovery_failed: bool,
+}
+
+/// Everything the History views need in one call. The frontend used to make one IPC call per
+/// project to find RECS folders and one per folder to scan it, and because the Ableton Sessions
+/// root contains every project folder, most files were walked and sent twice.
+#[tauri::command(async)]
+fn scan_history(
+    scan_paths: Vec<String>,
+    discovery_paths: Vec<String>,
+    root_search_path: Option<String>,
+) -> HistoryScan {
+    let mut discovery_failed = false;
+    let mut folders: Vec<String> = scan_paths;
+    for project_path in &discovery_paths {
+        match find_recs_folders(project_path) {
+            Ok(recs_folders) => folders.extend(recs_folders),
+            Err(error) => {
+                eprintln!("Unable to discover nearby RECS folders: {error}");
+                discovery_failed = true;
+            }
+        }
+    }
+    if let Some(search_path) = root_search_path {
+        match find_ableton_sessions_root(&search_path) {
+            Ok(Some(root)) => folders.push(root),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("Unable to discover Ableton Sessions root: {error}");
+                discovery_failed = true;
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let folders: Vec<String> = folders
+        .iter()
+        .map(|folder| history_folder(folder))
+        .filter(|folder| !folder.is_empty() && seen.insert(folder.clone()))
+        .collect();
+    let comparable: Vec<String> = folders.iter().map(|folder| comparable_path(folder)).collect();
+    let is_folder: Vec<bool> = folders.iter().map(|folder| Path::new(folder).is_dir()).collect();
+
+    let mut files = Vec::new();
+    let mut folders_failed = 0;
+    for (index, folder) in folders.iter().enumerate() {
+        // Skip a folder that another listed folder will walk anyway (same folder listed twice
+        // with different letter case, or a folder inside it). A missing folder still counts as
+        // failed, so the History error messages are unchanged.
+        let covered_by_another = comparable.iter().enumerate().any(|(other, other_path)| {
+            other != index
+                && is_folder[other]
+                && (comparable[index].starts_with(&format!("{other_path}/"))
+                    || (comparable[index] == *other_path && other < index))
+        });
+        if covered_by_another {
+            if !is_folder[index] {
+                folders_failed += 1;
+            }
+            continue;
+        }
+        match collect_media_files(Path::new(folder), true) {
+            Ok(found) => files.extend(found),
+            Err(error) => {
+                eprintln!("Unable to scan project history at {folder}: {error}");
+                folders_failed += 1;
+            }
+        }
+    }
+
+    HistoryScan {
+        files,
+        folders_scanned: folders.len(),
+        folders_failed,
+        discovery_failed,
+    }
 }
 
 #[cfg(windows)]
@@ -278,7 +389,7 @@ fn registered_ableton_executable() -> Option<std::path::PathBuf> {
         .find_map(|candidate| ableton_executable_from_install_dir(candidate))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_ableton_project(project_file: String) -> Result<(), String> {
     let project_path = Path::new(&project_file);
     if !project_path.is_file() || !project_path.extension()
@@ -770,8 +881,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             scan_bounce_folder,
-            find_recs_folders,
-            find_ableton_sessions_root,
+            scan_history,
             open_ableton_project,
             load_user_data,
             save_user_data,
