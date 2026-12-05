@@ -87,14 +87,17 @@ function isProjectSort(value: unknown): value is ProjectSort {
   return ['modified', 'created', 'name-asc', 'name-desc', 'oldest', 'random', 'manual'].includes(String(value));
 }
 
+// One shared formatter instead of building a new one for every card on every render.
+const projectDateFormatter = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'short',
+  day: 'numeric',
+});
+
 function formatProjectDate(project: Project): string {
   const timestamp = project.lastModifiedAt ?? Date.parse(project.lastModified);
   if (!Number.isFinite(timestamp) || timestamp <= 0) return project.lastModified;
-  return new Date(timestamp).toLocaleDateString(undefined, {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-  });
+  return projectDateFormatter.format(new Date(timestamp));
 }
 
 function loadSortPreferences(): Record<ProgressionStatus, ProjectSort> {
