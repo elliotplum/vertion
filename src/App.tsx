@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, type CSSProperties } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -65,6 +65,50 @@ function areMediaFileListsEqual(left: MediaFile[], right: MediaFile[]): boolean 
       && file.modified === other.modified
       && file.created === other.created;
   });
+}
+
+// Tokenising a name runs several regexes. The same few thousand filenames and project
+// names are compared over and over, so each name is tokenised once and remembered.
+const nameTokenCache = new Map<string, string[]>();
+
+function projectNameTokens(value: string): string[] {
+  const cached = nameTokenCache.get(value);
+  if (cached) return cached;
+  const tokens = value
+    .replace(/\.(als|wav|mp3|flac|aif|aiff)$/i, '')
+    .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token
+      && !['project', 'session', 'version', 'ver'].includes(token)
+      && !/^v\d+$/.test(token)
+      && !/^\d+$/.test(token));
+  nameTokenCache.set(value, tokens);
+  return tokens;
+}
+
+function matchesProjectName(filename: string, projectName: string): boolean {
+  const projectTokens = projectNameTokens(projectName);
+  const fileTokens = projectNameTokens(filename);
+  if (projectTokens.length === 0 || fileTokens.length === 0) return false;
+  if (projectTokens.length === 1 && projectTokens[0].length < 3) return false;
+  return fileTokens.some((_, start) => (
+    projectTokens.every((token, offset) => fileTokens[start + offset] === token)
+  ));
+}
+
+function recordedVersionToFile(version: RecordedVersion): MediaFile {
+  const exportedAtSecs = Math.floor(Date.parse(version.exported_at) / 1000);
+  return {
+    name: version.filename,
+    path: version.file_path,
+    file_type: 'audio',
+    size: 0,
+    modified: exportedAtSecs,
+    created: exportedAtSecs,
+  };
 }
 
 function isBackupProjectFile(filePath: string): boolean {
@@ -814,11 +858,14 @@ function MainApp() {
     isPlaying: false,
   });
   useEffect(() => {
+    // Called on every audio progress tick; only re-render the app when the track or
+    // play/pause state actually changes.
     const syncPlayback = () => {
-      setActivePlayback({
-        path: activeAudioElement?.dataset.audioPath || null,
-        isPlaying: Boolean(activeAudioElement && !activeAudioElement.paused && !activeAudioElement.ended),
-      });
+      const path = activeAudioElement?.dataset.audioPath || null;
+      const isPlaying = Boolean(activeAudioElement && !activeAudioElement.paused && !activeAudioElement.ended);
+      setActivePlayback((current) => (
+        current.path === path && current.isPlaying === isPlaying ? current : { path, isPlaying }
+      ));
     };
     document.addEventListener('pause', syncPlayback, true);
     document.addEventListener('ended', syncPlayback, true);
@@ -1330,28 +1377,6 @@ function MainApp() {
       .trim();
   };
 
-  const projectNameTokens = (value: string) => value
-    .replace(/\.(als|wav|mp3|flac|aif|aiff)$/i, '')
-    .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter((token) => token
-      && !['project', 'session', 'version', 'ver'].includes(token)
-      && !/^v\d+$/.test(token)
-      && !/^\d+$/.test(token));
-
-  const matchesProjectName = (filename: string, projectName: string) => {
-    const projectTokens = projectNameTokens(projectName);
-    const fileTokens = projectNameTokens(filename);
-    if (projectTokens.length === 0 || fileTokens.length === 0) return false;
-    if (projectTokens.length === 1 && projectTokens[0].length < 3) return false;
-    return fileTokens.some((_, start) => (
-      projectTokens.every((token, offset) => fileTokens[start + offset] === token)
-    ));
-  };
-
   const handleOpenInAbleton = useCallback(async (project: Project) => {
     if (!project.path) throw new Error('Link an Ableton project file or folder first.');
 
@@ -1570,91 +1595,94 @@ function MainApp() {
     group.projectName.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
-  const projectSaveFiles = historyFiles
-    .filter((file) => file.file_type === 'project'
-      && (!selectedDashboardProject || matchesProjectName(file.name, selectedDashboardProject.name)));
-  const currentProjectFile = projectSaveFiles
-    .filter((file) => !isInBackupFolder(file.path))
-    .sort((a, b) => b.modified - a.modified)[0];
-  const projectBackupFiles = projectSaveFiles
-    .filter((file) => isInBackupFolder(file.path))
-    .sort((a, b) => b.modified - a.modified);
-  const projectRecordedVersions = selectedDashboardProject
-    ? recordedVersions.filter((version) => (
-    Boolean(version.project_key && selectedDashboardProject.path
-      && normalizePath(version.project_key) === normalizePath(getHistoryFolder(selectedDashboardProject.path)))
-    || (version.project_name?.toLowerCase() === selectedDashboardProject.name.toLowerCase())
-    ))
-    : [];
-  const scannedHistoryAudioFiles = Array.from(new Map(historyFiles
-    .filter((file) => (
-    file.file_type === 'audio'
-    && !isInSamplesFolder(file.path)
-    && (selectedDashboardProject
-      ? matchesProjectName(file.name, selectedDashboardProject.name)
-      : dashboardProjects.projects.some((project) => matchesProjectName(file.name, project.name)))
-    ))
-    .map((file) => [normalizePath(file.path), file])).values())
-    .sort((a, b) => b.modified - a.modified);
-  const projectRecordedPaths = new Set(projectRecordedVersions.map((version) => normalizePath(version.file_path)));
-  const historyAudioFiles = [
-    ...scannedHistoryAudioFiles.filter((file) => !projectRecordedPaths.has(normalizePath(file.path))),
-    ...projectRecordedVersions.map((version) => ({
-    name: version.filename,
-    path: version.file_path,
-    file_type: 'audio' as const,
-    size: 0,
-    modified: Math.floor(Date.parse(version.exported_at) / 1000),
-    created: Math.floor(Date.parse(version.exported_at) / 1000),
-    })),
-  ].sort((a, b) => b.modified - a.modified);
-  const historyAudioPaths = new Set(historyAudioFiles.map((file) => normalizePath(file.path)));
-  const scannedRecentHistoryFiles = historyFiles.filter((file) => (
-    file.file_type === 'project' || historyAudioPaths.has(normalizePath(file.path))
-  ));
-  const recordedAudioPaths = new Set(recordedVersions.map((version) => normalizePath(version.file_path)));
-  const recentHistoryFiles = [
-    ...scannedRecentHistoryFiles.filter((file) => (
-    file.file_type !== 'audio' || !recordedAudioPaths.has(normalizePath(file.path))
-    )),
-    ...recordedVersions.map((version) => ({
-    name: version.filename,
-    path: version.file_path,
-    file_type: 'audio' as const,
-    size: 0,
-    modified: Math.floor(Date.parse(version.exported_at) / 1000),
-    created: Math.floor(Date.parse(version.exported_at) / 1000),
-    })),
-  ].sort((a, b) => b.modified - a.modified);
+  // Derived History data. Each value below is rebuilt only when the data it comes from
+  // changes, instead of on every render (audio progress, typing, hovering, ...).
+  const projects = dashboardProjects.projects;
 
-  const versionForFile = (file: MediaFile) => recordedVersions.find((version) => (
-    normalizePath(version.file_path) === normalizePath(file.path)
-    && Math.floor(Date.parse(version.exported_at) / 1000) === file.modified
-  ));
+  // Lookup table: "normalized path|modified seconds" -> recorded version (first match wins).
+  const versionByFile = useMemo(() => {
+    const versions = new Map<string, RecordedVersion>();
+    recordedVersions.forEach((version) => {
+      const key = `${normalizePath(version.file_path)}|${Math.floor(Date.parse(version.exported_at) / 1000)}`;
+      if (!versions.has(key)) versions.set(key, version);
+    });
+    return versions;
+  }, [recordedVersions]);
+  const versionForFile = useCallback(
+    (file: MediaFile) => versionByFile.get(`${normalizePath(file.path)}|${file.modified}`),
+    [versionByFile],
+  );
 
-  const projectForHistoryFile = (file: MediaFile) => {
+  const projectFolders = useMemo(() => projects
+    .filter((project) => project.path)
+    .map((project) => ({ project, folderPrefix: `${normalizePath(getHistoryFolder(project.path!))}/` })), [projects]);
+
+  const projectForHistoryFile = useCallback((file: MediaFile) => {
     const recordedProjectName = versionForFile(file)?.project_name;
+    const normalizedFilePath = normalizePath(file.path);
     return (
       (recordedProjectName
-        ? dashboardProjects.projects.find((project) => matchesProjectName(recordedProjectName, project.name))
+        ? projects.find((project) => matchesProjectName(recordedProjectName, project.name))
         : undefined)
-      ?? dashboardProjects.projects.find((project) => {
-        if (!project.path) return false;
-        const projectFolder = normalizePath(getHistoryFolder(project.path));
-        return normalizePath(file.path).startsWith(`${projectFolder}/`);
-      })
-      ?? dashboardProjects.projects.find((project) => matchesProjectName(file.name, project.name))
+      ?? projectFolders.find(({ folderPrefix }) => normalizedFilePath.startsWith(folderPrefix))?.project
+      ?? projects.find((project) => matchesProjectName(file.name, project.name))
     );
-  };
+  }, [projectFolders, projects, versionForFile]);
 
-  const recordedBounceFiles: MediaFile[] = recordedVersions.map((version) => ({
-    name: version.filename,
-    path: version.file_path,
-    file_type: 'audio',
-    size: 0,
-    modified: Math.floor(Date.parse(version.exported_at) / 1000),
-    created: Math.floor(Date.parse(version.exported_at) / 1000),
-  }));
+  const recordedBounceFiles = useMemo(() => recordedVersions.map(recordedVersionToFile), [recordedVersions]);
+
+  const {
+    currentProjectFile,
+    projectBackupFiles,
+    projectRecordedVersions,
+    historyAudioFiles,
+    recentHistoryFiles,
+  } = useMemo(() => {
+    const projectSaveFiles = historyFiles
+      .filter((file) => file.file_type === 'project'
+        && (!selectedDashboardProject || matchesProjectName(file.name, selectedDashboardProject.name)));
+    const currentProjectFile = projectSaveFiles
+      .filter((file) => !isInBackupFolder(file.path))
+      .sort((a, b) => b.modified - a.modified)[0];
+    const projectBackupFiles = projectSaveFiles
+      .filter((file) => isInBackupFolder(file.path))
+      .sort((a, b) => b.modified - a.modified);
+    const projectRecordedVersions = selectedDashboardProject
+      ? recordedVersions.filter((version) => (
+        Boolean(version.project_key && selectedDashboardProject.path
+          && normalizePath(version.project_key) === normalizePath(getHistoryFolder(selectedDashboardProject.path)))
+        || (version.project_name?.toLowerCase() === selectedDashboardProject.name.toLowerCase())
+      ))
+      : [];
+    const scannedHistoryAudioFiles = Array.from(new Map(historyFiles
+      .filter((file) => (
+        file.file_type === 'audio'
+        && !isInSamplesFolder(file.path)
+        && (selectedDashboardProject
+          ? matchesProjectName(file.name, selectedDashboardProject.name)
+          : projects.some((project) => matchesProjectName(file.name, project.name)))
+      ))
+      .map((file) => [normalizePath(file.path), file])).values())
+      .sort((a, b) => b.modified - a.modified);
+    const projectRecordedPaths = new Set(projectRecordedVersions.map((version) => normalizePath(version.file_path)));
+    const historyAudioFiles = [
+      ...scannedHistoryAudioFiles.filter((file) => !projectRecordedPaths.has(normalizePath(file.path))),
+      ...projectRecordedVersions.map(recordedVersionToFile),
+    ].sort((a, b) => b.modified - a.modified);
+    const historyAudioPaths = new Set(historyAudioFiles.map((file) => normalizePath(file.path)));
+    const scannedRecentHistoryFiles = historyFiles.filter((file) => (
+      file.file_type === 'project' || historyAudioPaths.has(normalizePath(file.path))
+    ));
+    const recordedAudioPaths = new Set(recordedVersions.map((version) => normalizePath(version.file_path)));
+    const recentHistoryFiles = [
+      ...scannedRecentHistoryFiles.filter((file) => (
+        file.file_type !== 'audio' || !recordedAudioPaths.has(normalizePath(file.path))
+      )),
+      ...recordedVersions.map(recordedVersionToFile),
+    ].sort((a, b) => b.modified - a.modified);
+    return { currentProjectFile, projectBackupFiles, projectRecordedVersions, historyAudioFiles, recentHistoryFiles };
+  }, [historyFiles, projects, recordedVersions, selectedDashboardProject]);
+
   const openTrackInProject = (audioPath: string) => {
     const normalizedPath = normalizePath(audioPath);
     const file = [
@@ -1663,7 +1691,7 @@ function MainApp() {
     ].find((candidate) => normalizePath(candidate.path) === normalizedPath);
     const project = file
       ? projectForHistoryFile(file)
-      : dashboardProjects.projects.find((candidate) => matchesProjectName(audioPath.split(/[\\/]/).pop() || '', candidate.name));
+      : projects.find((candidate) => matchesProjectName(audioPath.split(/[\\/]/).pop() || '', candidate.name));
     if (project) setSelectedProjectId(project.id);
     setPendingHistoryTrackPath(audioPath);
     setCurrentView('project-history');
@@ -1678,15 +1706,30 @@ function MainApp() {
     setPendingHistoryTrackPath(null);
   }, [currentView, historyAudioFiles, pendingHistoryTrackPath, selectedDashboardProject]);
 
-  const getLatestBounce = (project: Project) => {
+  // Every dashboard card shows its project's newest bounce. Working that out per card on every
+  // render cost cards x files x projects comparisons; here each file is matched to its project
+  // once, and the cards just look the answer up.
+  const latestBounceByProject = useMemo(() => {
+    const latest = new Map<string, MediaFile>();
     const candidates = [
       ...historyFiles.filter((file) => file.file_type === 'audio' && !isInSamplesFolder(file.path)),
       ...recordedBounceFiles,
-    ].filter((file) => projectForHistoryFile(file)?.id === project.id);
-    const latestBounce = candidates.sort((left, right) => right.modified - left.modified)[0];
+    ];
+    candidates.forEach((file) => {
+      const project = projectForHistoryFile(file);
+      if (!project) return;
+      const current = latest.get(project.id);
+      if (!current || file.modified > current.modified) latest.set(project.id, file);
+    });
+    return latest;
+  }, [historyFiles, projectForHistoryFile, recordedBounceFiles]);
+  const getLatestBounce = useCallback((project: Project) => {
+    const latestBounce = latestBounceByProject.get(project.id);
     return latestBounce ? { path: latestBounce.path, name: latestBounce.name } : null;
-  };
-  const toggleLatestBounce = async (
+  }, [latestBounceByProject]);
+  // Only touches module-level audio state, so one stable function is enough; a new function
+  // on every render would make the memoised dashboard re-render too.
+  const toggleLatestBounce = useCallback(async (
     project: Project,
     bounce: { path: string; name: string },
   ) => {
@@ -1730,7 +1773,7 @@ function MainApp() {
       audio.pause();
       notifyAudioPlaybackChange();
     }
-  };
+  }, []);
 
   filteredProjects.sort((a, b) => {
     if (sortBy === 'name') return a.projectName.localeCompare(b.projectName);
