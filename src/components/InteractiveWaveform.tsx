@@ -127,6 +127,20 @@ export function InteractiveWaveform({
     setCommentText('');
   };
 
+  const playFromComment = (timestampSecs: number) => {
+    const audio = audioRef.current;
+    if (!audio || isLoading) return;
+
+    setSelectedTimeSecs(timestampSecs);
+    audio.currentTime = timestampSecs;
+    if (isPlaying) return;
+
+    audio.play().then(() => setIsPlaying(true)).catch((error: unknown) => {
+      console.error('Playback error:', error);
+      setErrorMsg('Playback error');
+    });
+  };
+
   // Keep this local formatter tied to the waveform's display conventions.
   const formatTime = (secs: number) => {
     if (isNaN(secs)) return '0:00';
@@ -142,6 +156,8 @@ export function InteractiveWaveform({
     <div className="waveform-widget-container">
       <audio
         ref={audioRef}
+        data-audio-path={audioPath}
+        data-track-title={audioPath.split(/[\\/]/).pop() || 'Audio'}
         onTimeUpdate={() => {
           if (audioRef.current) setSelectedTimeSecs(audioRef.current.currentTime);
         }}
@@ -224,7 +240,19 @@ export function InteractiveWaveform({
                 if (audioRef.current) audioRef.current.currentTime = comment.timestampSecs;
               }}
             >
-              <span className="comment-timestamp">{comment.timeStr}</span>
+              <button
+                type="button"
+                className="comment-timestamp"
+                title={`Play from ${comment.timeStr}`}
+                aria-label={`Play ${audioPath.split(/[\\/]/).pop() || 'audio'} from ${comment.timeStr}`}
+                disabled={isLoading}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  playFromComment(comment.timestampSecs);
+                }}
+              >
+                {comment.timeStr}
+              </button>
               <span className="comment-text">{comment.text}</span>
             </div>
           ))}

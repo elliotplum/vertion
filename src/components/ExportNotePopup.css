@@ -1,0 +1,153 @@
+.export-note-popup {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  padding: 18px;
+  overflow: hidden;
+  background: #17171b;
+  border: 1px solid #38383f;
+  color: #e0e0e0;
+}
+
+.export-note-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid #2d2d34;
+}
+
+.export-note-header h1 {
+  max-width: 300px;
+  overflow: hidden;
+  color: #fff;
+  font-size: 15px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.export-note-eyebrow {
+  color: #ff7700;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+
+.export-note-close {
+  border: 0;
+  background: transparent;
+  color: #888;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.export-note-close:hover {
+  color: #fff;
+}
+
+.export-note-form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 13px;
+  min-height: 0;
+  padding-top: 14px;
+}
+
+.export-note-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: #aaa;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.export-note-field input,
+.export-note-field textarea {
+  width: 100%;
+  border: 1px solid #32323a;
+  border-radius: 5px;
+  outline: none;
+  background: #101013;
+  color: #eee;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  padding: 9px 10px;
+}
+
+.export-note-field textarea {
+  flex: 1;
+  min-height: 100px;
+  resize: none;
+}
+
+.export-note-field input:focus,
+.export-note-field textarea:focus {
+  border-color: #ff7700;
+}
+
+.export-version-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: #888;
+  font-size: 10px;
+}
+
+.export-version-meta strong {
+  color: #ff9a42;
+  font-size: 12px;
+}
+
+.export-note-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.export-note-actions button {
+  min-width: 76px;
+  padding: 7px 12px;
+  border-radius: 5px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.export-note-skip {
+  border: 1px solid #36363d;
+  background: transparent;
+  color: #aaa;
+}
+
+.export-note-save {
+  border: 1px solid #ff7700;
+  background: #ff7700;
+  color: #fff;
+}
+
+.export-note-save:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.export-note-error {
+  color: #ff7777;
+  font-size: 11px;
+}
+
+.export-note-waiting {
+  margin-top: 16px;
+  color: #888;
+  font-size: 12px;
+}
