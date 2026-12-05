@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { readFile } from '@tauri-apps/plugin-fs';
@@ -230,13 +230,34 @@ interface AppSettings {
 }
 
 const waveformCache = new Map<string, Promise<WaveformData>>();
-const audioFileCache = new Map<string, Promise<Uint8Array>>();
 let activeAudioElement: HTMLAudioElement | null = null;
 let lastAudioElement: HTMLAudioElement | null = null;
 let activeAudioTitle = '';
 let activeAudioCoverImage = '';
-let dashboardBounceAudio: { path: string; audio: HTMLAudioElement; url: string } | null = null;
+let dashboardBounceAudio: { path: string; audio: HTMLAudioElement } | null = null;
 const DEFAULT_COVER = '/covers/default_cover.jpg';
+
+// Reads an audio file once, decodes it and keeps only the bar heights; the decoded audio
+// (often 100+ MB for a long WAV) is released as soon as this returns.
+async function computeWaveform(audioPath: string): Promise<WaveformData> {
+  const response = await fetch(convertFileSrc(audioPath));
+  if (!response.ok) throw new Error(`Could not read audio file (${response.status})`);
+  const encodedAudio = await response.arrayBuffer();
+  const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
+  try {
+    const decodedAudio = await audioContext.decodeAudioData(encodedAudio);
+    const rmsValues = computeRmsWaveform(decodedAudio, 180);
+    return {
+      bars: rmsValues.map((rmsValue) => ({
+        top: Math.max(12, Math.floor(rmsValue * 92)),
+        bottom: Math.max(8, Math.floor(rmsValue * 75)),
+      })),
+      duration: decodedAudio.duration,
+    };
+  } finally {
+    await audioContext.close();
+  }
+}
 
 function notifyAudioPlaybackChange() {
   window.dispatchEvent(new Event('vertion:audio-playback-change'));
@@ -339,7 +360,6 @@ function InteractiveWaveform({
 
   const waveformContainerRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const blobUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!lazyLoad || isNearViewport || !waveformContainerRef.current) return;
@@ -365,49 +385,17 @@ function InteractiveWaveform({
       setBars([]);
 
       try {
-        let filePromise = audioFileCache.get(audioPath);
-        if (!filePromise) {
-          filePromise = readFile(audioPath);
-          audioFileCache.set(audioPath, filePromise);
-        }
-        const contents = await filePromise;
-        const audioBuffer = new ArrayBuffer(contents.byteLength);
-        new Uint8Array(audioBuffer).set(contents);
-        if (!preloadOnly) {
-          const blob = new Blob([audioBuffer], { type: 'audio/mpeg' });
-
-          if (blobUrlRef.current) {
-            URL.revokeObjectURL(blobUrlRef.current);
-          }
-
-          const url = URL.createObjectURL(blob);
-          blobUrlRef.current = url;
-
-          if (audioRef.current && isMounted) {
-            audioRef.current.src = url;
-            audioRef.current.load();
-          }
+        // The <audio> element streams the file from disk through Tauri's asset protocol, so
+        // only the part being played is in memory (previously the whole file was copied in,
+        // twice, and kept forever).
+        if (!preloadOnly && audioRef.current && isMounted) {
+          audioRef.current.src = convertFileSrc(audioPath);
+          audioRef.current.load();
         }
 
         let waveformPromise = waveformCache.get(audioPath);
         if (!waveformPromise) {
-          waveformPromise = (async () => {
-            const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
-            try {
-              const decodedAudio = await audioContext.decodeAudioData(audioBuffer.slice(0));
-              const rmsValues = computeRmsWaveform(decodedAudio, 180);
-
-              return {
-                bars: rmsValues.map((rmsValue) => ({
-                  top: Math.max(12, Math.floor(rmsValue * 92)),
-                  bottom: Math.max(8, Math.floor(rmsValue * 75)),
-                })),
-                duration: decodedAudio.duration,
-              };
-            } finally {
-              await audioContext.close();
-            }
-          })();
+          waveformPromise = computeWaveform(audioPath);
           waveformCache.set(audioPath, waveformPromise);
         }
 
@@ -418,7 +406,6 @@ function InteractiveWaveform({
         }
       } catch (err: any) {
         console.error('Failed to load audio file:', err);
-        audioFileCache.delete(audioPath);
         waveformCache.delete(audioPath);
         if (isMounted) {
           setErrorMsg(err.message || 'Could not load audio file');
@@ -440,9 +427,6 @@ function InteractiveWaveform({
         notifyAudioPlaybackChange();
       }
       if (lastAudioElement === audioRef.current) lastAudioElement = null;
-      if (blobUrlRef.current) {
-        URL.revokeObjectURL(blobUrlRef.current);
-      }
     };
   }, [audioPath, isNearViewport, lazyLoad, loadWaveform, preloadOnly]);
 
@@ -532,6 +516,7 @@ function InteractiveWaveform({
     <div className="waveform-widget-container" ref={waveformContainerRef}>
       <audio 
         ref={audioRef}
+        preload="metadata"
         data-audio-path={audioPath}
         data-track-title={audioPath.split(/[\\/]/).pop() || 'Audio'}
         data-cover-image={coverImage}
@@ -904,7 +889,6 @@ function MainApp() {
     if (dashboardBounceAudio) {
       dashboardBounceAudio.audio.pause();
       dashboardBounceAudio.audio.remove();
-      URL.revokeObjectURL(dashboardBounceAudio.url);
       if (activeAudioElement === dashboardBounceAudio.audio) {
         activeAudioElement = null;
         activeAudioTitle = '';
@@ -1726,25 +1710,16 @@ function MainApp() {
       if (dashboardBounceAudio) {
         dashboardBounceAudio.audio.pause();
         dashboardBounceAudio.audio.remove();
-        URL.revokeObjectURL(dashboardBounceAudio.url);
         dashboardBounceAudio = null;
       }
-      const contents = await readFile(bounce.path);
-      const audioBuffer = new Uint8Array(contents).buffer;
-      const extension = bounce.path.split('.').pop()?.toLowerCase();
-      const mimeType = extension === 'wav' ? 'audio/wav'
-        : extension === 'flac' ? 'audio/flac'
-          : extension === 'aif' || extension === 'aiff' ? 'audio/aiff'
-            : 'audio/mpeg';
-      const url = URL.createObjectURL(new Blob([audioBuffer], { type: mimeType }));
-      audio = new Audio(url);
+      audio = new Audio(convertFileSrc(bounce.path)); // streamed from disk, not read into memory
       audio.dataset.audioPath = bounce.path;
       audio.dataset.trackTitle = bounce.name;
       audio.dataset.coverImage = project.coverImage || DEFAULT_COVER;
       audio.hidden = true;
       audio.setAttribute('aria-hidden', 'true');
       document.body.appendChild(audio);
-      dashboardBounceAudio = { path: bounce.path, audio, url };
+      dashboardBounceAudio = { path: bounce.path, audio };
     }
 
     if (activeAudioElement && activeAudioElement !== audio) {
