@@ -937,6 +937,12 @@ function MainApp() {
     return () => { cancelled = true; };
   }, []);
 
+  // The event listeners below need the latest projects, but re-subscribing whenever projects
+  // change (every notes keystroke) cost 4 IPC calls plus a full versions reload each time.
+  // They subscribe once and read the latest values through this ref instead.
+  const latestDashboardProjects = useRef(dashboardProjects);
+  latestDashboardProjects.current = dashboardProjects;
+
   useEffect(() => {
     let cancelled = false;
     let unlistenRecorded: (() => void) | undefined;
@@ -966,13 +972,14 @@ function MainApp() {
     void listen<VersionRecordedEvent>('version-updated', (event) => {
       const { version } = event.payload;
       setRecordedVersions((current) => current.map((item) => item.id === version.id ? version : item));
-      const matchingProject = dashboardProjects.projects.find((project) => (
+      const { projects: currentProjects, isLoaded, updateProject } = latestDashboardProjects.current;
+      const matchingProject = currentProjects.find((project) => (
         project.path
         && version.project_key
         && normalizePath(getHistoryFolder(project.path)) === normalizePath(version.project_key)
       ));
-      if (matchingProject && dashboardProjects.isLoaded) {
-        dashboardProjects.updateProject(matchingProject.id, {});
+      if (matchingProject && isLoaded) {
+        updateProject(matchingProject.id, {});
       }
       refreshVersions();
     })
@@ -986,7 +993,7 @@ function MainApp() {
       unlistenRecorded?.();
       unlistenUpdated?.();
     };
-  }, [dashboardProjects.isLoaded, dashboardProjects.projects, dashboardProjects.updateProject]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;

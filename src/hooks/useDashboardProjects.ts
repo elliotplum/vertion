@@ -3,6 +3,10 @@ import { invoke } from '@tauri-apps/api/core';
 import type { Project, ProgressionStatus } from '../Types';
 
 const STORAGE_KEY = 'vertion.dashboard-projects.v1';
+// Typing in notes changes the projects on every keystroke. Saving waits until typing pauses
+// for this long, so a burst of keystrokes becomes one save instead of one per key.
+// Closing the window only hides it (the page keeps running), so a waiting save still runs.
+const SAVE_DELAY_MS = 400;
 
 export interface ImportedProject {
   id: string;
@@ -114,21 +118,25 @@ export function useDashboardProjects() {
       }
       return;
     }
-    saveQueue.current = saveQueue.current
-      .catch(() => undefined)
-      .then(() => invoke('save_user_data', { key: 'projects', data: projects }))
-      .then(() => {
-        setStorageError(null);
-      })
-      .catch((error: unknown) => {
-        console.error('Could not save projects to the app database:', error);
-        try {
-          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(projects));
-        } catch (fallbackError) {
-          console.error('Could not save the browser backup of project data:', fallbackError);
-        }
-        setStorageError('Project changes could not be saved to the app database.');
-      });
+    const timer = window.setTimeout(() => {
+      saveQueue.current = saveQueue.current
+        .catch(() => undefined)
+        .then(() => invoke('save_user_data', { key: 'projects', data: projects }))
+        .then(() => {
+          setStorageError(null);
+        })
+        .catch((error: unknown) => {
+          console.error('Could not save projects to the app database:', error);
+          try {
+            window.localStorage.setItem(STORAGE_KEY, JSON.stringify(projects));
+          } catch (fallbackError) {
+            console.error('Could not save the browser backup of project data:', fallbackError);
+          }
+          setStorageError('Project changes could not be saved to the app database.');
+        });
+    }, SAVE_DELAY_MS);
+    // A newer change replaces this one before it is written; only the latest state is saved.
+    return () => window.clearTimeout(timer);
   }, [databaseReady, isLoaded, projects]);
 
   const addProject = useCallback((name: string, path?: string) => {
