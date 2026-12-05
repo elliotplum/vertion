@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from 'react';
+import { memo, useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from 'react';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -339,6 +339,21 @@ function computeRmsWaveform(audioBuffer: AudioBuffer, numBars: number = 120): nu
   return rmsValues.map((val) => val / maxRms);
 }
 
+// The 180 bars (540 elements) only change when a new waveform loads. Playing audio updates the
+// playhead about 4 times a second; memo() lets React skip re-rendering the bars each time.
+const WaveformBars = memo(function WaveformBars({ bars }: { bars: { top: number; bottom: number }[] }) {
+  return (
+    <div className="waveform-bars-container">
+      {bars.map((bar, idx) => (
+        <div key={idx} className="waveform-bar-column">
+          <div className="waveform-bar-top" style={{ height: `${bar.top}%` }} />
+          <div className="waveform-bar-bottom" style={{ height: `${bar.bottom}%` }} />
+        </div>
+      ))}
+    </div>
+  );
+});
+
 // SoundCloud-Style High-Detail Waveform & Robust Blob Playback Component
 function InteractiveWaveform({ 
   audioPath, 
@@ -587,14 +602,7 @@ function InteractiveWaveform({
           );
         })}
 
-        <div className="waveform-bars-container">
-          {bars.map((bar, idx) => (
-            <div key={idx} className="waveform-bar-column">
-              <div className="waveform-bar-top" style={{ height: `${bar.top}%` }} />
-              <div className="waveform-bar-bottom" style={{ height: `${bar.bottom}%` }} />
-            </div>
-          ))}
-        </div>
+        <WaveformBars bars={bars} />
       </div>
 
       <div className="waveform-footer-row">
