@@ -152,6 +152,13 @@ pub fn init_db(db_path: &PathBuf) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS idx_versions_exported_at ON versions(exported_at DESC);
         CREATE INDEX IF NOT EXISTS idx_projects_updated ON projects(updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_versions_file_exported ON versions(file_path, exported_at);
+        CREATE TABLE IF NOT EXISTS waveforms (
+            file_path TEXT PRIMARY KEY NOT NULL,
+            file_size INTEGER NOT NULL,
+            modified_ms INTEGER NOT NULL,
+            duration REAL NOT NULL,
+            rms_json TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS app_state (
             state_key TEXT PRIMARY KEY NOT NULL,
             state_json TEXT NOT NULL,
@@ -375,6 +382,32 @@ pub fn save_app_state(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// A previously computed waveform, valid only while the file's size and modified time match.
+pub fn load_waveform(conn: &Connection, file_path: &str, file_size: i64, modified_ms: i64) -> Result<Option<(f64, String)>> {
+    conn.query_row(
+        "SELECT duration, rms_json FROM waveforms WHERE file_path = ?1 AND file_size = ?2 AND modified_ms = ?3",
+        rusqlite::params![file_path, file_size, modified_ms],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+pub fn save_waveform(conn: &Connection, file_path: &str, file_size: i64, modified_ms: i64, duration: f64, rms_json: &str) -> Result<()> {
+    conn.execute(
+        "
+        INSERT INTO waveforms (file_path, file_size, modified_ms, duration, rms_json)
+        VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT(file_path) DO UPDATE SET
+            file_size = excluded.file_size,
+            modified_ms = excluded.modified_ms,
+            duration = excluded.duration,
+            rms_json = excluded.rms_json
+        ",
+        rusqlite::params![file_path, file_size, modified_ms, duration, rms_json],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +460,18 @@ mod tests {
         assert_eq!(versions[0].next_goals, "Tighten the bridge");
         assert_eq!(versions[0].project_name.as_deref(), Some("Draft project label"));
 
+        drop(conn);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn cached_waveform_is_ignored_once_the_file_changes() {
+        let path = temporary_database("waveform");
+        let conn = init_db(&path).unwrap();
+        save_waveform(&conn, "C:/exports/a.wav", 100, 5000, 12.5, "[0.5,1]").unwrap();
+        assert_eq!(load_waveform(&conn, "C:/exports/a.wav", 100, 5000).unwrap(), Some((12.5, "[0.5,1]".to_string())));
+        assert_eq!(load_waveform(&conn, "C:/exports/a.wav", 101, 5000).unwrap(), None);
+        assert_eq!(load_waveform(&conn, "C:/exports/a.wav", 100, 6000).unwrap(), None);
         drop(conn);
         remove_database(&path);
     }

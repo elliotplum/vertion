@@ -239,24 +239,36 @@ const DEFAULT_COVER = '/covers/default_cover.jpg';
 
 // Reads an audio file once, decodes it and keeps only the bar heights; the decoded audio
 // (often 100+ MB for a long WAV) is released as soon as this returns.
+// Decoding a track is the slow part (seconds for a long WAV), so the result is saved in the
+// app database and reused until the file changes; each file is decoded once, not on every launch.
 async function computeWaveform(audioPath: string): Promise<WaveformData> {
+  const saved = await invoke<{ duration: number; rms: number[] } | null>('load_waveform', { path: audioPath })
+    .catch(() => null);
+  if (saved) return waveformFromRms(saved.rms, saved.duration);
+
   const response = await fetch(convertFileSrc(audioPath));
   if (!response.ok) throw new Error(`Could not read audio file (${response.status})`);
   const encodedAudio = await response.arrayBuffer();
   const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
   try {
     const decodedAudio = await audioContext.decodeAudioData(encodedAudio);
-    const rmsValues = computeRmsWaveform(decodedAudio, 180);
-    return {
-      bars: rmsValues.map((rmsValue) => ({
-        top: Math.max(12, Math.floor(rmsValue * 92)),
-        bottom: Math.max(8, Math.floor(rmsValue * 75)),
-      })),
-      duration: decodedAudio.duration,
-    };
+    const rms = computeRmsWaveform(decodedAudio, 180);
+    invoke('save_waveform', { path: audioPath, duration: decodedAudio.duration, rms })
+      .catch((error: unknown) => console.error('Could not save the waveform:', error));
+    return waveformFromRms(rms, decodedAudio.duration);
   } finally {
     await audioContext.close();
   }
+}
+
+function waveformFromRms(rms: number[], duration: number): WaveformData {
+  return {
+    bars: rms.map((rmsValue) => ({
+      top: Math.max(12, Math.floor(rmsValue * 92)),
+      bottom: Math.max(8, Math.floor(rmsValue * 75)),
+    })),
+    duration,
+  };
 }
 
 function notifyAudioPlaybackChange() {

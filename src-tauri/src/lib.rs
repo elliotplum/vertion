@@ -768,6 +768,42 @@ fn update_dashboard_project_activity(app: &AppHandle, project_path: &str) -> Res
         .map_err(|error| format!("Could not save updated project activity: {error}"))
 }
 
+#[derive(Serialize)]
+struct CachedWaveform {
+    duration: f64,
+    rms: Vec<f64>,
+}
+
+/// Size and modified time identify one version of a file; a re-export changes them.
+fn file_fingerprint(path: &str) -> Result<(i64, i64), String> {
+    let metadata = fs::metadata(path).map_err(|error| format!("Could not inspect {path}: {error}"))?;
+    let modified_ms = metadata.modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0);
+    Ok((metadata.len() as i64, modified_ms))
+}
+
+/// Returns the saved waveform for an audio file, if it was computed for this exact file version.
+#[tauri::command(async)]
+fn load_waveform(app: AppHandle, path: String) -> Result<Option<CachedWaveform>, String> {
+    let (size, modified_ms) = file_fingerprint(&path)?;
+    let cached = db::load_waveform(&*database(&app)?, &path, size, modified_ms)
+        .map_err(|error| format!("Could not load the saved waveform: {error}"))?;
+    Ok(cached.and_then(|(duration, rms_json)| {
+        serde_json::from_str(&rms_json).ok().map(|rms| CachedWaveform { duration, rms })
+    }))
+}
+
+#[tauri::command(async)]
+fn save_waveform(app: AppHandle, path: String, duration: f64, rms: Vec<f64>) -> Result<(), String> {
+    let (size, modified_ms) = file_fingerprint(&path)?;
+    let rms_json = serde_json::to_string(&rms).map_err(|error| format!("Could not encode the waveform: {error}"))?;
+    db::save_waveform(&*database(&app)?, &path, size, modified_ms, duration, &rms_json)
+        .map_err(|error| format!("Could not save the waveform: {error}"))
+}
+
 #[tauri::command]
 fn dismiss_export_popup(app: AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("export-note") {
@@ -893,6 +929,8 @@ pub fn run() {
             set_export_folder,
             list_versions,
             save_version_note,
+            load_waveform,
+            save_waveform,
             dismiss_export_popup
         ]);
     if let Err(error) = app.run(tauri::generate_context!()) {
