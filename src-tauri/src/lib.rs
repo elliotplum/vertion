@@ -24,6 +24,18 @@ const EXPORT_FOLDER_STATE_KEY: &str = "export_folder";
 
 struct WatcherState(Mutex<Option<PathBuf>>);
 
+/// The app's one SQLite connection, opened and migrated once at startup. Each query locks it
+/// briefly; the Mutex makes sure only one thread (UI command or export watcher) uses it at a time.
+struct Database(Mutex<rusqlite::Connection>);
+
+fn database(app: &AppHandle) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, String> {
+    app.state::<Database>()
+        .inner()
+        .0
+        .lock()
+        .map_err(|_| "The app database lock was poisoned.".to_string())
+}
+
 #[derive(Deserialize)]
 struct StoredProject {
     name: String,
@@ -435,8 +447,7 @@ fn validate_state_key(key: &str) -> Result<(), String> {
 #[tauri::command]
 fn load_user_data(app: tauri::AppHandle, key: String) -> Result<Option<serde_json::Value>, String> {
     validate_state_key(&key)?;
-    let database_path = app_database_path(&app)?;
-    let stored = db::load_app_state(&database_path, &key)
+    let stored = db::load_app_state(&*database(&app)?, &key)
         .map_err(|error| format!("Could not load {key} from app database: {error}"))?;
     stored
         .map(|json| serde_json::from_str(&json).map_err(|error| format!("Stored {key} data is invalid: {error}")))
@@ -446,16 +457,14 @@ fn load_user_data(app: tauri::AppHandle, key: String) -> Result<Option<serde_jso
 #[tauri::command]
 fn save_user_data(app: tauri::AppHandle, key: String, data: serde_json::Value) -> Result<(), String> {
     validate_state_key(&key)?;
-    let database_path = app_database_path(&app)?;
     let json = serde_json::to_string(&data)
         .map_err(|error| format!("Could not encode {key} data: {error}"))?;
-    db::save_app_state(&database_path, &key, &json)
+    db::save_app_state(&*database(&app)?, &key, &json)
         .map_err(|error| format!("Could not save {key} to app database: {error}"))
 }
 
 fn stored_projects(app: &AppHandle) -> Result<Vec<StoredProject>, String> {
-    let database_path = app_database_path(app)?;
-    let stored = db::load_app_state(&database_path, "projects")
+    let stored = db::load_app_state(&*database(app)?, "projects")
         .map_err(|error| format!("Could not load projects for export matching: {error}"))?;
     stored
         .map(|json| serde_json::from_str(&json)
@@ -588,15 +597,16 @@ pub fn record_finished_export(app: &AppHandle, path: &Path, exported_at: &str) -
             None
         }
     };
-    let database_path = app_database_path(app)?;
-    if let Some(version) = db::record_version(
-        &database_path,
+    let recorded = db::record_version(
+        &mut *database(app)?,
         matched_project.as_ref(),
         &path.to_string_lossy(),
         &filename,
         exported_at,
     )
-    .map_err(|error| format!("Could not insert export version: {error}"))? {
+    .map_err(|error| format!("Could not insert export version: {error}"))?;
+    // The database lock was released at the end of the statement above, before notifying.
+    if let Some(version) = recorded {
         app.emit("version-recorded", VersionRecordedEvent { version: version.clone() })
             .map_err(|error| format!("Could not notify the frontend about the export: {error}"))?;
         show_export_popup(app)?;
@@ -639,8 +649,7 @@ fn show_export_popup(app: &AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn get_export_folder(app: AppHandle) -> Result<Option<String>, String> {
-    let database_path = app_database_path(&app)?;
-    let saved = db::load_app_state(&database_path, EXPORT_FOLDER_STATE_KEY)
+    let saved = db::load_app_state(&*database(&app)?, EXPORT_FOLDER_STATE_KEY)
         .map_err(|error| format!("Could not load the export folder setting: {error}"))?;
     let folder = saved
         .map(|json| serde_json::from_str::<String>(&json)
@@ -666,10 +675,9 @@ fn set_export_folder(app: AppHandle, folder_path: String, state: tauri::State<'_
         return Err("The export watcher is already running for another folder. Restart Vertion to change folders.".into());
     }
 
-    let database_path = app_database_path(&app)?;
     let json = serde_json::to_string(&canonical_path.to_string_lossy().to_string())
         .map_err(|error| format!("Could not encode export folder setting: {error}"))?;
-    db::save_app_state(&database_path, EXPORT_FOLDER_STATE_KEY, &json)
+    db::save_app_state(&*database(&app)?, EXPORT_FOLDER_STATE_KEY, &json)
         .map_err(|error| format!("Could not save export folder setting: {error}"))?;
     watcher::start_watcher(app.clone(), canonical_path.clone());
     *active_path = Some(canonical_path);
@@ -678,8 +686,7 @@ fn set_export_folder(app: AppHandle, folder_path: String, state: tauri::State<'_
 
 #[tauri::command]
 fn list_versions(app: AppHandle) -> Result<Vec<db::Version>, String> {
-    let database_path = app_database_path(&app)?;
-    db::list_versions(&database_path)
+    db::list_versions(&*database(&app)?)
         .map_err(|error| format!("Could not load recorded export versions: {error}"))
 }
 
@@ -712,9 +719,8 @@ fn save_version_note(
             key: normalized_project_key(&path),
         })
     });
-    let database_path = app_database_path(&app)?;
     db::save_version_note(
-        &database_path,
+        &mut *database(&app)?,
         version_id,
         &version_name,
         &note_text,
@@ -726,21 +732,17 @@ fn save_version_note(
     if let Some(project_path) = selected_project_path {
         update_dashboard_project_activity(&app, &project_path)?;
     }
-    let database_path = app_database_path(&app)?;
-    if let Some(version) = db::list_versions(&database_path)
-        .map_err(|error| format!("Could not reload the saved export note: {error}"))?
-        .into_iter()
-        .find(|version| version.id == version_id)
-    {
-        app.emit("version-updated", VersionRecordedEvent { version })
-            .map_err(|error| format!("Could not notify the frontend about saved export notes: {error}"))?;
-    }
+    let version = db::load_version(&*database(&app)?, version_id)
+        .map_err(|error| format!("Could not reload the saved export note: {error}"))?;
+    app.emit("version-updated", VersionRecordedEvent { version })
+        .map_err(|error| format!("Could not notify the frontend about saved export notes: {error}"))?;
     Ok(())
 }
 
 fn update_dashboard_project_activity(app: &AppHandle, project_path: &str) -> Result<(), String> {
-    let database_path = app_database_path(app)?;
-    let Some(stored) = db::load_app_state(&database_path, "projects")
+    // Held for the whole read-modify-write so no other save can slip in between.
+    let conn = database(app)?;
+    let Some(stored) = db::load_app_state(&conn, "projects")
         .map_err(|error| format!("Could not load projects for activity update: {error}"))?
     else {
         return Ok(());
@@ -762,7 +764,7 @@ fn update_dashboard_project_activity(app: &AppHandle, project_path: &str) -> Res
     }
     let json = serde_json::to_string(&projects)
         .map_err(|error| format!("Could not encode updated project activity: {error}"))?;
-    db::save_app_state(&database_path, "projects", &json)
+    db::save_app_state(&conn, "projects", &json)
         .map_err(|error| format!("Could not save updated project activity: {error}"))
 }
 
@@ -849,11 +851,13 @@ pub fn run() {
         .setup(|app| {
             let database_path = app_database_path(app.handle())
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
-            db::init_db(&database_path)?;
+            let connection = db::init_db(&database_path)?;
+            let saved_export_folder = db::load_app_state(&connection, EXPORT_FOLDER_STATE_KEY)?;
+            app.manage(Database(Mutex::new(connection)));
             build_export_popup(app)?;
             build_tray(app)?;
 
-            if let Some(saved) = db::load_app_state(&database_path, EXPORT_FOLDER_STATE_KEY)? {
+            if let Some(saved) = saved_export_folder {
                 let folder: String = serde_json::from_str(&saved)?;
                 let path = PathBuf::from(folder);
                 if path.is_dir() {

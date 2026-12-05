@@ -23,9 +23,16 @@ pub struct Version {
     pub timestamp: String,
 }
 
+/// Opens the database and brings its schema up to date. Called once at startup; the app then
+/// reuses this one connection for every query instead of reopening the file each time.
 pub fn init_db(db_path: &PathBuf) -> Result<Connection> {
     let conn = Connection::open(db_path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // Write-ahead logging: a write appends to a log instead of rewriting pages through a rollback
+    // journal, so commits are cheaper and reads never wait for writes. NORMAL sync is the
+    // recommended pairing; a power cut can lose the last commit but never corrupts the file.
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     conn.execute_batch("BEGIN IMMEDIATE;")?;
 
@@ -144,6 +151,7 @@ pub fn init_db(db_path: &PathBuf) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS idx_versions_proj ON versions(project_id);
         CREATE INDEX IF NOT EXISTS idx_versions_exported_at ON versions(exported_at DESC);
         CREATE INDEX IF NOT EXISTS idx_projects_updated ON projects(updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_versions_file_exported ON versions(file_path, exported_at);
         CREATE TABLE IF NOT EXISTS app_state (
             state_key TEXT PRIMARY KEY NOT NULL,
             state_json TEXT NOT NULL,
@@ -226,13 +234,12 @@ fn suggested_version_name(conn: &Connection, project_id: Option<i64>, filename: 
 }
 
 pub fn record_version(
-    db_path: &PathBuf,
+    conn: &mut Connection,
     project: Option<&ProjectLink>,
     file_path: &str,
     filename: &str,
     exported_at: &str,
 ) -> Result<Option<Version>> {
-    let mut conn = init_db(db_path)?;
     let transaction = conn.transaction()?;
 
     let existing: Option<i64> = transaction
@@ -259,11 +266,10 @@ pub fn record_version(
     let id = transaction.last_insert_rowid();
     transaction.commit()?;
 
-    let conn = init_db(db_path)?;
-    load_version(&conn, id).map(Some)
+    load_version(conn, id).map(Some)
 }
 
-fn load_version(conn: &Connection, id: i64) -> Result<Version> {
+pub fn load_version(conn: &Connection, id: i64) -> Result<Version> {
     conn.query_row(
         "
         SELECT v.id, v.project_id, p.project_key, COALESCE(p.name, v.project_label), v.version_name, v.file_path,
@@ -292,8 +298,7 @@ fn load_version(conn: &Connection, id: i64) -> Result<Version> {
     )
 }
 
-pub fn list_versions(db_path: &PathBuf) -> Result<Vec<Version>> {
-    let conn = init_db(db_path)?;
+pub fn list_versions(conn: &Connection) -> Result<Vec<Version>> {
     let mut statement = conn.prepare(
         "
         SELECT v.id, v.project_id, p.project_key, COALESCE(p.name, v.project_label), v.version_name, v.file_path,
@@ -323,7 +328,7 @@ pub fn list_versions(db_path: &PathBuf) -> Result<Vec<Version>> {
 }
 
 pub fn save_version_note(
-    db_path: &PathBuf,
+    conn: &mut Connection,
     id: i64,
     version_name: &str,
     note_text: &str,
@@ -331,7 +336,6 @@ pub fn save_version_note(
     project_label: Option<&str>,
     project: Option<&ProjectLink>,
 ) -> Result<()> {
-    let mut conn = init_db(db_path)?;
     let transaction = conn.transaction()?;
     let project_id = project.map(|link| upsert_project(&transaction, link)).transpose()?;
     let updated = transaction.execute(
@@ -348,8 +352,7 @@ pub fn save_version_note(
     transaction.commit()
 }
 
-pub fn load_app_state(db_path: &PathBuf, key: &str) -> Result<Option<String>> {
-    let conn = init_db(db_path)?;
+pub fn load_app_state(conn: &Connection, key: &str) -> Result<Option<String>> {
     conn.query_row(
         "SELECT state_json FROM app_state WHERE state_key = ?1",
         [key],
@@ -358,8 +361,7 @@ pub fn load_app_state(db_path: &PathBuf, key: &str) -> Result<Option<String>> {
     .optional()
 }
 
-pub fn save_app_state(db_path: &PathBuf, key: &str, value: &str) -> Result<()> {
-    let conn = init_db(db_path)?;
+pub fn save_app_state(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "
         INSERT INTO app_state (state_key, state_json, updated_at)
@@ -388,13 +390,21 @@ mod tests {
         ))
     }
 
+    // WAL mode adds -wal and -shm files next to the database.
+    fn remove_database(path: &PathBuf) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
     #[test]
     fn records_unassigned_versions_and_deduplicates_path_and_timestamp() {
         let path = temporary_database("dedupe");
-        let first = record_version(&path, None, "C:/exports/mix-2.wav", "mix-2.wav", "2026-11-04T20:00:00.000Z")
+        let mut conn = init_db(&path).unwrap();
+        let first = record_version(&mut conn, None, "C:/exports/mix-2.wav", "mix-2.wav", "2026-11-04T20:00:00.000Z")
             .unwrap()
             .unwrap();
-        let duplicate = record_version(&path, None, "C:/exports/mix-2.wav", "mix-2.wav", "2026-11-04T20:00:00.000Z")
+        let duplicate = record_version(&mut conn, None, "C:/exports/mix-2.wav", "mix-2.wav", "2026-11-04T20:00:00.000Z")
             .unwrap();
 
         assert_eq!(first.version_name, "v2");
@@ -402,7 +412,7 @@ mod tests {
         assert!(duplicate.is_none());
 
         save_version_note(
-            &path,
+            &mut conn,
             first.id,
             &first.version_name,
             "Changed the chorus",
@@ -411,13 +421,14 @@ mod tests {
             None,
         )
         .unwrap();
-        let versions = list_versions(&path).unwrap();
+        let versions = list_versions(&conn).unwrap();
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].note_text, "Changed the chorus");
         assert_eq!(versions[0].next_goals, "Tighten the bridge");
         assert_eq!(versions[0].project_name.as_deref(), Some("Draft project label"));
 
-        std::fs::remove_file(path).unwrap();
+        drop(conn);
+        remove_database(&path);
     }
 
     #[test]
@@ -450,7 +461,7 @@ mod tests {
             .unwrap();
         }
 
-        let conn = init_db(&path).unwrap();
+        let mut conn = init_db(&path).unwrap();
         let project_id_nullable: i64 = conn.query_row(
             "SELECT \"notnull\" FROM pragma_table_info('versions') WHERE name = 'project_id'",
             [],
@@ -463,13 +474,13 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(migrated_note, "kept note");
-        drop(conn);
 
-        let unassigned = record_version(&path, None, "C:/exports/new.wav", "new.wav", "2026-11-04T21:00:00.000Z")
+        let unassigned = record_version(&mut conn, None, "C:/exports/new.wav", "new.wav", "2026-11-04T21:00:00.000Z")
             .unwrap()
             .unwrap();
         assert_eq!(unassigned.project_id, None);
 
-        std::fs::remove_file(path).unwrap();
+        drop(conn);
+        remove_database(&path);
     }
 }
