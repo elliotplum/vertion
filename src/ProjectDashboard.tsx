@@ -31,7 +31,10 @@ const STATUS_SECTIONS: { key: ProgressionStatus; label: string; accent: string }
   { key: 'archived', label: 'ARCHIVE', accent: '#555555' },
 ];
 
-type ProjectSort = 'modified' | 'created' | 'name-asc' | 'name-desc' | 'oldest' | 'random' | 'manual';
+/** The folder a bounce file sits in, shown as its location. */
+const bounceFolder = (path: string) => path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))) || path;
+
+type ProjectSort ='modified' | 'created' | 'name-asc' | 'name-desc' | 'oldest' | 'random' | 'manual';
 
 interface ProjectDrag {
   pointerId: number;
@@ -869,6 +872,24 @@ export const ProjectDashboard = React.memo(function ProjectDashboard({
               ) : (
                 <strong className="detail-path">No linked path</strong>
               )}
+              <span>Bounce</span>
+              {(() => {
+                const latestBounce = getLatestBounce(detailProject);
+                if (!latestBounce) return <strong className="detail-path">No bounce found</strong>;
+                return (
+                  <button
+                    type="button"
+                    className="detail-path-link"
+                    title={latestBounce.path}
+                    onClick={() => revealItemInDir(latestBounce.path).catch((error: unknown) => {
+                      console.error('Could not reveal bounce location:', error);
+                      setAbletonError(String(error));
+                    })}
+                  >
+                    {bounceFolder(latestBounce.path)}
+                  </button>
+                );
+              })()}
               <span>Last updated</span><strong>{detailProject.lastModified}</strong>
             </div>
             <section className="dashboard-project-notes">

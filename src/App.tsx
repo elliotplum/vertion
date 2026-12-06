@@ -1329,6 +1329,16 @@ function MainApp() {
     }
   };
 
+  const handleRevealBounce = async (bouncePath: string) => {
+    setHistoryFolderError(null);
+    try {
+      await revealItemInDir(bouncePath);
+    } catch (error) {
+      console.error('Error opening bounce location in File Explorer:', error);
+      setHistoryFolderError('Could not open the bounce location in File Explorer.');
+    }
+  };
+
   const toggleAudioStatus = (projectId: string, audioPath: string, targetStatus: 'active' | 'archived') => {
     setAudioOverrides(prev => ({
       ...prev,
@@ -2112,6 +2122,23 @@ function MainApp() {
                         </button>
                       </p>
                     )}
+                    {(() => {
+                      const latestBounce = getLatestBounce(selectedDashboardProject);
+                      if (!latestBounce) return null;
+                      return (
+                        <p className="history-project-path">
+                          <span>Bounce</span>
+                          <button
+                            type="button"
+                            className="history-project-path-link"
+                            title={latestBounce.path}
+                            onClick={() => void handleRevealBounce(latestBounce.path)}
+                          >
+                            {getProjectDirectory(latestBounce.path) || latestBounce.path}
+                          </button>
+                        </p>
+                      );
+                    })()}
                     {historyAbletonError && <p className="history-artwork-error" role="alert">{historyAbletonError}</p>}
                     {historyArtworkError && <p className="history-artwork-error" role="alert">{historyArtworkError}</p>}
                     {historyFolderError && <p className="history-artwork-error" role="alert">{historyFolderError}</p>}
